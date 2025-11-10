@@ -16,6 +16,7 @@ dependencies = [
     "torch>=2.8.0",
     "uvicorn>=0.36.0",
     "wandb>=0.21.3",
+    "filelock>=3.0.0",
 ]
 
 [build-system]
@@ -60,18 +61,23 @@ name = "pytorch-cu128"
 url = "https://download.pytorch.org/whl/cu128"  
 explicit = true
 
-[project.optional-dependencies]  
-cpu = [  
-    "torch>=2.8.0",  
-]  
-gpu = [  
-    "torch>=2.8.0",  
-]  
+[project.optional-dependencies]
+cpu = [
+    "torch>=2.8.0",
+]
+gpu = [
+    "torch>=2.8.0",
+]
+tpu = [
+    "torch>=2.8.0",
+    "torch_xla[tpu]>=2.8.0",
+]
   
-[tool.uv]  
-conflicts = [  
-    [  
-        { extra = "cpu" },  
-        { extra = "gpu" },  
-    ],  
+[tool.uv]
+conflicts = [
+    [
+        { extra = "cpu" },
+        { extra = "gpu" },
+        { extra = "tpu" },
+    ],
 ]  

@@ -6,6 +6,14 @@ import torch
 from torch import Tensor
 import torch.distributed as dist
 
+# TPU support
+try:
+    import torch_xla.core.xla_model as xm
+    TORCH_XLA_AVAILABLE = True
+except ImportError:
+    TORCH_XLA_AVAILABLE = False
+    xm = None
+
 @torch.compile
 def zeropower_via_newtonschulz5(G: Tensor, steps: int) -> Tensor:
     """
@@ -110,6 +118,13 @@ class DistMuon(torch.optim.Optimizer):
         params = list(params)
         assert all(p.ndim == 2 for p in params), "Muon expects 2D parameters only"
         rank = dist.get_rank()
+        # Detect if we're on TPU
+        self.is_tpu = TORCH_XLA_AVAILABLE and xm is not None
+        try:
+            if self.is_tpu:
+                self.is_tpu = xm.xla_device().type == 'xla'
+        except:
+            self.is_tpu = False
         # Group all parameters by their shape
         shapes = sorted({p.shape for p in params}) # sort to ensure consistent / deterministic ordering
         param_groups = []
@@ -131,42 +146,17 @@ class DistMuon(torch.optim.Optimizer):
         # Ensure all grads exist
         assert all(p.grad is not None for group in self.param_groups for p in group["params"]), "All params must have grads"
 
-        # Kick off all the reduce scatter operations to average up the gradients across all ranks
-        all_reduce_futures = []
-        for group in self.param_groups:
-            params = group["params"]
-            zero_buffer = group["zero_buffer"]
-            # Go through params in groups of world_size.
-            for base_i in range(0, len(params), world_size):
-                # The compute owner of each param is rank i % world_size
-                owner_idx = base_i + rank
-                # each rank stacks up its chunk of world_size params into a list
-                rs_input = [p.grad for p in params[base_i:base_i + world_size]]
-                # pad rs_input with the zero buffer to complete the group
-                rs_input.extend([zero_buffer] * (world_size - len(rs_input)))
-                # the output buffer gets strided across the group based on the rank
-                rs_output = params[owner_idx].grad if owner_idx < len(params) else torch.empty_like(zero_buffer)
-                # reduce scatter the gradients within this group of world_size params
-                work = dist.reduce_scatter(rs_output, rs_input, op=dist.ReduceOp.AVG, async_op=True).get_future()
-                all_reduce_futures.append(work)
+        if self.is_tpu:
+            # TPU version with torch_xla
+            for group in self.param_groups:
+                params = group["params"]
+                for p in params:
+                    if p.grad is None:
+                        continue
+                    g = p.grad
+                    # Average gradients across all replicas
+                    g = xm.all_reduce(xm.REDUCE_SUM, g) / world_size
 
-        # Now each rank computes the update and gathers
-        future_idx = 0
-        all_gather_futures = []
-        for group in self.param_groups:
-            params = group["params"]
-            zero_buffer = group["zero_buffer"]
-            # Go through params in groups of world_size.
-            for base_i in range(0, len(params), world_size):
-                # The compute owner of each param is rank i % world_size
-                owner_idx = base_i + rank # calculate the index of the param that this rank owns
-                # Wait for the reduce scatter to complete
-                all_reduce_futures[future_idx].wait() # possibly later we could use wait_any polling instead
-                future_idx += 1
-                # Owner computes the Muon update, result is in its param
-                if owner_idx < len(params):
-                    p = params[owner_idx]
-                    g = p.grad  # now averaged across ranks
                     state = self.state[p]
                     if "momentum_buffer" not in state:
                         state["momentum_buffer"] = torch.zeros_like(g)
@@ -176,12 +166,59 @@ class DistMuon(torch.optim.Optimizer):
                     g = zeropower_via_newtonschulz5(g, steps=group["ns_steps"])
                     scale = (max(1.0, p.size(-2) / p.size(-1)) ** 0.5)
                     p.add_(g, alpha=-group["lr"] * scale)
-                # Replicate updated parameters to all ranks
-                ag_input = params[owner_idx] if owner_idx < len(params) else zero_buffer
-                ag_output = params[base_i:base_i + world_size]
-                ag_output.extend([torch.empty_like(zero_buffer) for _ in range(world_size - len(ag_output))]) # pad
-                work = dist.all_gather(ag_output, ag_input, async_op=True).get_future()
-                all_gather_futures.append(work)
+        else:
+            # Original GPU/CUDA version
+            # Kick off all the reduce scatter operations to average up the gradients across all ranks
+            all_reduce_futures = []
+            for group in self.param_groups:
+                params = group["params"]
+                zero_buffer = group["zero_buffer"]
+                # Go through params in groups of world_size.
+                for base_i in range(0, len(params), world_size):
+                    # The compute owner of each param is rank i % world_size
+                    owner_idx = base_i + rank
+                    # each rank stacks up its chunk of world_size params into a list
+                    rs_input = [p.grad for p in params[base_i:base_i + world_size]]
+                    # pad rs_input with the zero buffer to complete the group
+                    rs_input.extend([zero_buffer] * (world_size - len(rs_input)))
+                    # the output buffer gets strided across the group based on the rank
+                    rs_output = params[owner_idx].grad if owner_idx < len(params) else torch.empty_like(zero_buffer)
+                    # reduce scatter the gradients within this group of world_size params
+                    work = dist.reduce_scatter(rs_output, rs_input, op=dist.ReduceOp.AVG, async_op=True).get_future()
+                    all_reduce_futures.append(work)
 
-        # Wait for all work to finish
-        torch.futures.collect_all(all_gather_futures).wait()
+            # Now each rank computes the update and gathers
+            future_idx = 0
+            all_gather_futures = []
+            for group in self.param_groups:
+                params = group["params"]
+                zero_buffer = group["zero_buffer"]
+                # Go through params in groups of world_size.
+                for base_i in range(0, len(params), world_size):
+                    # The compute owner of each param is rank i % world_size
+                    owner_idx = base_i + rank # calculate the index of the param that this rank owns
+                    # Wait for the reduce scatter to complete
+                    all_reduce_futures[future_idx].wait() # possibly later we could use wait_any polling instead
+                    future_idx += 1
+                    # Owner computes the Muon update, result is in its param
+                    if owner_idx < len(params):
+                        p = params[owner_idx]
+                        g = p.grad  # now averaged across ranks
+                        state = self.state[p]
+                        if "momentum_buffer" not in state:
+                            state["momentum_buffer"] = torch.zeros_like(g)
+                        buf: Tensor = state["momentum_buffer"]
+                        buf.lerp_(g, 1.0 - group["momentum"])
+                        g = g.lerp_(buf, group["momentum"]) if group["nesterov"] else buf
+                        g = zeropower_via_newtonschulz5(g, steps=group["ns_steps"])
+                        scale = (max(1.0, p.size(-2) / p.size(-1)) ** 0.5)
+                        p.add_(g, alpha=-group["lr"] * scale)
+                    # Replicate updated parameters to all ranks
+                    ag_input = params[owner_idx] if owner_idx < len(params) else zero_buffer
+                    ag_output = params[base_i:base_i + world_size]
+                    ag_output.extend([torch.empty_like(zero_buffer) for _ in range(world_size - len(ag_output))]) # pad
+                    work = dist.all_gather(ag_output, ag_input, async_op=True).get_future()
+                    all_gather_futures.append(work)
+
+            # Wait for all work to finish
+            torch.futures.collect_all(all_gather_futures).wait()

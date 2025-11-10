@@ -17,6 +17,10 @@ def tokenizing_distributed_data_loader(B, T, split, tokenizer_threads=4, tokeniz
     # scratch buffer holds the tokens for one iteration
     token_buffer = deque() # we stream tokens on the right and pop from the left
 
+    # Determine if we're using TPU for pin_memory and non_blocking logic
+    is_cuda = (device == "cuda" or (hasattr(device, 'type') and device.type == "cuda"))
+    is_tpu = (device == "tpu" or (hasattr(device, 'type') and device.type == "xla"))
+
     # infinite iterator over document batches
     def document_batches():
         while True:
@@ -39,11 +43,13 @@ def tokenizing_distributed_data_loader(B, T, split, tokenizer_threads=4, tokeniz
         # Move tokens from the deque into the scratch buffer
         tokens = [token_buffer.popleft() for _ in range(needed_tokens)]
         # CUDA supports memory pinning for faster transfers between CPU and GPU:
-        scratch = torch.tensor(tokens, dtype=torch.int64, pin_memory=(device == "cuda"))
+        # TPU doesn't support pin_memory
+        scratch = torch.tensor(tokens, dtype=torch.int64, pin_memory=is_cuda)
         # Create the inputs/targets as 1D tensors
         inputs_cpu = scratch[:-1].to(dtype=torch.int32)
         targets_cpu = scratch[1:]
-        # Reshape to 2D and move to GPU async
-        inputs = inputs_cpu.view(B, T).to(device=device, dtype=torch.int32, non_blocking=True)
-        targets = targets_cpu.view(B, T).to(device=device, dtype=torch.int64, non_blocking=True)
+        # Reshape to 2D and move to device
+        # For TPU, non_blocking is not needed/supported
+        inputs = inputs_cpu.view(B, T).to(device=device, dtype=torch.int32, non_blocking=is_cuda)
+        targets = targets_cpu.view(B, T).to(device=device, dtype=torch.int64, non_blocking=is_cuda)
         yield inputs, targets

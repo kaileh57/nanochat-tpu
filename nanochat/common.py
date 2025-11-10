@@ -10,6 +10,16 @@ import torch
 import torch.distributed as dist
 from filelock import FileLock
 
+# TPU support - import torch_xla if available
+try:
+    import torch_xla
+    import torch_xla.core.xla_model as xm
+    import torch_xla.distributed.xla_backend
+    TORCH_XLA_AVAILABLE = True
+except ImportError:
+    TORCH_XLA_AVAILABLE = False
+    xm = None
+
 class ColoredFormatter(logging.Formatter):
     """Custom formatter that adds colors to log messages."""
     # ANSI color codes
@@ -128,7 +138,18 @@ def get_dist_info():
         return False, 0, 0, 1
 
 def autodetect_device_type():
-    # prefer to use CUDA if available, otherwise use MPS, otherwise fallback on CPU
+    # prefer to use TPU if available, then CUDA, then MPS, otherwise fallback on CPU
+    if TORCH_XLA_AVAILABLE:
+        try:
+            # Check if we're actually running on a TPU
+            devices = xm.get_xla_supported_devices()
+            if any('TPU' in str(d) for d in devices):
+                device_type = "tpu"
+                print0(f"Autodetected device type: {device_type}")
+                return device_type
+        except:
+            pass
+
     if torch.cuda.is_available():
         device_type = "cuda"
     elif torch.backends.mps.is_available():
@@ -138,19 +159,23 @@ def autodetect_device_type():
     print0(f"Autodetected device type: {device_type}")
     return device_type
 
-def compute_init(device_type="cuda"): # cuda|cpu|mps
+def compute_init(device_type="cuda"): # cuda|cpu|mps|tpu
     """Basic initialization that we keep doing over and over, so make common."""
 
-    assert device_type in ["cuda", "mps", "cpu"], "Invalid device type atm"
+    assert device_type in ["cuda", "mps", "cpu", "tpu"], "Invalid device type atm"
     if device_type == "cuda":
         assert torch.cuda.is_available(), "Your PyTorch installation is not configured for CUDA but device_type is 'cuda'"
     if device_type == "mps":
         assert torch.backends.mps.is_available(), "Your PyTorch installation is not configured for MPS but device_type is 'mps'"
+    if device_type == "tpu":
+        assert TORCH_XLA_AVAILABLE, "torch_xla is not installed but device_type is 'tpu'. Install with: pip install torch_xla[tpu]"
 
     # Reproducibility
     torch.manual_seed(42)
     if device_type == "cuda":
         torch.cuda.manual_seed(42)
+    elif device_type == "tpu":
+        xm.set_rng_state(42)
     # skipping full reproducibility for now, possibly investigate slowdown later
     # torch.use_deterministic_algorithms(True)
 
@@ -158,9 +183,22 @@ def compute_init(device_type="cuda"): # cuda|cpu|mps
     if device_type == "cuda":
         torch.set_float32_matmul_precision("high") # uses tf32 instead of fp32 for matmuls
 
-    # Distributed setup: Distributed Data Parallel (DDP), optional, and requires CUDA
+    # Distributed setup: Distributed Data Parallel (DDP)
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
-    if ddp and device_type == "cuda":
+
+    if device_type == "tpu":
+        # TPU setup with torch_xla
+        device = xm.xla_device()
+        if not dist.is_initialized():
+            # Initialize process group for TPU
+            dist.init_process_group(backend="xla", init_method='xla://')
+        # Barrier to ensure all processes are synchronized
+        xm.rendezvous("init")
+        ddp_rank = xm.get_ordinal()
+        ddp_world_size = xm.xrt_world_size()
+        ddp_local_rank = xm.get_local_ordinal()
+        ddp = ddp_world_size > 1
+    elif ddp and device_type == "cuda":
         device = torch.device("cuda", ddp_local_rank)
         torch.cuda.set_device(device)  # make "cuda" default to this device
         dist.init_process_group(backend="nccl", device_id=device)
@@ -170,12 +208,22 @@ def compute_init(device_type="cuda"): # cuda|cpu|mps
 
     if ddp_rank == 0:
         logger.info(f"Distributed world size: {ddp_world_size}")
+        if device_type == "tpu":
+            logger.info(f"TPU device: {device}")
 
     return ddp, ddp_rank, ddp_local_rank, ddp_world_size, device
 
 def compute_cleanup():
     """Companion function to compute_init, to clean things up before script exit"""
     if is_ddp():
+        if TORCH_XLA_AVAILABLE:
+            try:
+                # Check if we're on TPU
+                if xm.xla_device().type == 'xla':
+                    # No special cleanup needed for TPU
+                    pass
+            except:
+                pass
         dist.destroy_process_group()
 
 class DummyWandb:
